@@ -20,6 +20,10 @@ amd64 与 arm64 各自独立构建、各自上传，但**发布时共用一个�
 | 重提该版已核验产物可重试发布 | 重复提交会触发 `retry`，或点击版本页「重试发布」按钮 |
 | 网页标出各版缺的架构 | 首页每行显示 `amd64 ✓` / `arm64 缺失` 与「缺 arm64」 |
 | 下载现行标签指向的镜像索引 | `/tags/<tag>/index.json`，另有 `/exports/current.oci` 下载可离线导入的完整布局 tar |
+| 下载的布局可直接离线导入 | 包内 `index.json` 的 descriptor 带 `org.opencontainers.image.ref.name` 标签；文件名、包内标签与索引、清单摘要一致 |
+| 下载按受理时的发布版本快照 | 受理时一次性锁定版本与索引字节；打包期间照常发布新版本，不影响本次下载 |
+| 下载前逐个核对对象 | 索引、清单、config、各层在写入 tar 时逐一核对 size 与 SHA-256；缺失/损坏则在网页列出摘要与原因并拒绝返回归档 |
+| 共享对象只收一份 | 多个清单共用的层/config 在 tar 中只写一次 |
 
 ## 快速开始（docker compose）
 
@@ -82,11 +86,22 @@ app-1.4.2-amd64/
 | `GET /exports/current.oci` | 下载现行标签的完整 OCI 布局 tar（含 index、ocilayout、全部 blob） |
 | `GET /healthz` | 健康检查 |
 
+### 下载完整布局的保证
+
+`GET /exports/current.oci` 面向离线导入，遵循「以受理时的发布版本为准」：
+
+1. **快照**：受理请求时在共享锁内一次性读出 `current` 版本、发布索引的摘要/大小/字节，以及 `index.json` 里该标签的描述符。三者必须一致（摘要、大小、版本都要对得上），否则拒绝并报告不一致之处。打包在锁外进行，期间照常发布新版本只会新增对象（对象库只追加），不会影响本次归档。
+2. **文件名与标签一致**：下载文件名是 `<tag>-<版本>.oci.tar`；tar 内 `index.json` 是一个独立的顶层索引，其 descriptor 带有 `org.opencontainers.image.ref.name=<tag>` 与 `org.opencontainers.image.version=<版本>`，指向已发布的多架构镜像索引。缺少该注解时 `skopeo`/`crane`/`oras` 找不到可导入的标签。响应头 `X-OCI-Index-Digest` 给出该索引摘要。
+3. **逐一核对**：写入 tar 的索引、每个清单、每个 config、每个层，都在复制的同一遍里就着实际字节核对引用记录的 `size` 与 SHA-256；截断、超长、摘要不符、无法读取都会中止。
+4. **失败不返回归档**：任一对象缺失或损坏时返回 `409`，网页逐行列出「摘要 / 类型 / 原因」，不产生 tar 字节。
+5. **共享对象一份**：同一摘要被多个清单引用时在 tar 中只出现一次。
+6. **分块流式**：层按 1 MiB 分块边读边校验边写入；归档暂存于 `SpooledTemporaryFile`（32 MiB 内存后落盘），每次下载至多占用一份归档大小的临时空间。
+
 用下载到的布局可以直接离线加载：
 
 ```bash
 tar -xf latest-1.4.2.oci.tar -C /tmp/oci
-# 例如用 skopeo 复制成本地 docker 镜像
+# 例如用 skopeo 复制成本地 docker 镜像（包内标签即 REF_NAME）
 skopeo copy oci:/tmp/oci:latest docker-daemon:app:1.4.2
 ```
 
@@ -124,7 +139,7 @@ python3 scripts/make_sample_oci.py /tmp/demo --arch arm64 --version 1.0.0
 RELEASE_ARTIFACT_DIR=/tmp/demo RELEASE_DATA_DIR=/tmp/demo-data python3 -m gunicorn wsgi:app
 ```
 
-测试覆盖：版本解析与名称分类、对象缺失/截断/摘要不符/重复键/架构冲突、首份保留、自动发布、只升不降、写失败保留旧标签与重试、缺失架构展示、索引与布局下载、解压路径穿越/链接/压缩炸弹、后台 reconciler 与重启后状态恢复。
+测试覆盖：版本解析与名称分类、对象缺失/截断/摘要不符/重复键/架构冲突、首份保留、自动发布、只升不降、写失败保留旧标签与重试、缺失架构展示、索引与布局下载、下载快照与发布并发、下载时缺失/损坏对象逐摘要报告、共享层去重、解压路径穿越/链接/压缩炸弹、后台 reconciler 与重启后状态恢复。
 
 ## 部署注意
 

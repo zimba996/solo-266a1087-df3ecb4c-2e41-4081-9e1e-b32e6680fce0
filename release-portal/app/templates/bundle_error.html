@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}无法生成完整布局{% endblock %}
+{% block content %}
+<section class="card">
+  <h2>无法生成完整布局</h2>
+  <p class="banner banner-error">
+    对象库缺少对象或内容损坏，本次没有返回归档。请修复下表中的对象后重试。
+  </p>
+  <table class="bundle-problems">
+    <thead><tr><th>摘要</th><th>类型</th><th>原因</th></tr></thead>
+    <tbody>
+      {% for problem in problems %}
+      <tr>
+        <td><code>{{ problem.digest }}</code></td>
+        <td>{{ problem.kind }}</td>
+        <td>{{ problem.reason }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p><a href="{{ url_for('index') }}">返回总览</a></p>
+</section>
+{% endblock %}

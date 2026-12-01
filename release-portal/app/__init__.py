@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import io
-import json
 import logging
 import tarfile
 import tempfile
@@ -24,14 +22,8 @@ from flask import (
     url_for,
 )
 
+from .bundle import BundleError, snapshot_current, write_bundle
 from .config import Config, load_config
-from .oci import (
-    INDEX_MEDIA_TYPE,
-    MANIFEST_MEDIA_TYPE,
-    blob_file,
-    load_json_bytes,
-    parse_digest,
-)
 from .release import (
     OUTCOME_DUPLICATE,
     OUTCOME_REJECTED,
@@ -40,7 +32,6 @@ from .release import (
 )
 from .store import Store, StoreError
 from .uploads import UploadError, extract_upload
-from .util import json_bytes
 from .versions import classify_name, parse_version
 
 log = logging.getLogger(__name__)
@@ -287,38 +278,29 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
     @app.get("/exports/current.oci")
     def download_bundle() -> Response:
-        """Stream a tar of the currently published layout (offline import).
+        """Stream a verified, self-contained tar of the published layout.
 
-        The tar is spooled to disk beyond a small in-memory threshold so a
-        multi-gigabyte image does not have to fit in RAM.
+        The release is captured once when the request is accepted; packaging
+        runs outside the lock, so publishing a new version mid-download is
+        safe.  Every object written is re-checked against the size and digest
+        that reference it, and shared blobs are written once.  If any object is
+        missing or corrupt the archive is discarded and the response names the
+        offending digest and reason instead.
         """
 
         try:
-            state = store.read_state()
-        except StoreError:
-            abort(404)
-        current = state.get("current") or {}
-        document, index_digest = store.current_index_document() or (None, None)
-        if not document or not index_digest:
+            snapshot = snapshot_current(store)
+        except BundleError as exc:
+            return render_bundle_error(exc)
+        except StoreError as exc:
+            return render_bundle_error_message(str(exc))
+        if snapshot is None:
             abort(404, description="当前没有已发布的标签")
+
         spool = tempfile.SpooledTemporaryFile(max_size=32 * 1024 * 1024)
         try:
             with tarfile.open(fileobj=spool, mode="w") as archive:
-                index_bytes = json_bytes(document)
-                _add_bytes(archive, "index.json", index_bytes)
-                _add_bytes(
-                    archive,
-                    "oci-layout",
-                    json.dumps({"imageLayoutVersion": "1.0.0"}).encode(),
-                )
-                for digest in _walk_digests(document, store):
-                    blob = store.root / "blobs" / "sha256" / digest.split(":", 1)[1]
-                    if blob.is_file():
-                        archive.add(
-                            str(blob),
-                            arcname=f"blobs/sha256/{digest.split(':', 1)[1]}",
-                            recursive=False,
-                        )
+                write_bundle(store, snapshot, archive)
             size = spool.tell()
             spool.seek(0)
 
@@ -333,14 +315,18 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                     spool.close()
 
             response = Response(chunks(), mimetype="application/x-tar")
+        except BundleError as exc:
+            spool.close()
+            return render_bundle_error(exc)
         except BaseException:
             spool.close()
             raise
         response.headers["Content-Length"] = str(size)
         response.headers["Content-Disposition"] = (
             "attachment; filename="
-            f'"{cfg.tag}-{current.get("version", "current")}.oci.tar"'
+            f'"{cfg.tag}-{snapshot.version}.oci.tar"'
         )
+        response.headers["X-OCI-Index-Digest"] = snapshot.index_digest
         return response
 
     # -- errors ------------------------------------------------------------
@@ -365,55 +351,21 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
 
 # -- helpers ------------------------------------------------------------------
-def _add_bytes(archive: tarfile.TarFile, name: str, data: bytes) -> None:
-    info = tarfile.TarInfo(name)
-    info.size = len(data)
-    info.mode = 0o644
-    archive.addfile(info, io.BytesIO(data))
+def render_bundle_error(exc: BundleError) -> tuple[str, int]:
+    """A page that names each offending digest and why no archive was sent."""
+
+    return (
+        render_template(
+            "bundle_error.html",
+            problems=exc.problems,
+            message=str(exc),
+        ),
+        409,
+    )
 
 
-def _walk_digests(document: Any, store: Store) -> list[str]:
-    """All blobs needed to resolve ``document`` offline (deepest-first)."""
-
-    found: list[str] = []
-
-    def visit(current: Any) -> None:
-        if not isinstance(current, dict):
-            return
-        for descriptor in current.get("manifests") or []:
-            if not isinstance(descriptor, dict):
-                continue
-            digest = descriptor.get("digest")
-            if not isinstance(digest, str) or parse_digest(digest) is None:
-                continue
-            if descriptor.get("mediaType") in (INDEX_MEDIA_TYPE, MANIFEST_MEDIA_TYPE):
-                try:
-                    child = load_json_bytes(blob_file(store.root, digest).read_bytes())
-                except (OSError, ValueError):
-                    child = None
-                if isinstance(child, dict):
-                    if descriptor.get("mediaType") == INDEX_MEDIA_TYPE:
-                        visit(child)
-                    else:
-                        # Manifest: pull in config + layers, then the manifest.
-                        for key in ("config",):
-                            child_descriptor = child.get(key)
-                            if (
-                                isinstance(child_descriptor, dict)
-                                and isinstance(child_descriptor.get("digest"), str)
-                            ):
-                                found.append(child_descriptor["digest"])
-                        for layer in child.get("layers") or []:
-                            if isinstance(layer, dict) and isinstance(
-                                layer.get("digest"), str
-                            ):
-                                found.append(layer["digest"])
-            if digest not in found:
-                found.append(digest)
-
-    visit(document)
-    # De-duplicate while keeping deterministic order.
-    return list(dict.fromkeys(found))
+def render_bundle_error_message(message: str) -> tuple[str, int]:
+    return render_template("error.html", code=500, message=message), 500
 
 
 def flash_result(result: Any, name: str) -> None:

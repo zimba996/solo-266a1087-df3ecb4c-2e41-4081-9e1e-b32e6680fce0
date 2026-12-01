@@ -124,4 +124,7 @@ tr.is-incomplete td { color: #3c4557; }
 
 details summary { cursor: pointer; color: var(--accent); font-size: 0.85rem; }
 
+.bundle-problems code { background: #fdecee; }
+.bundle-problems td:last-child { color: var(--error); }
+
 .footer { text-align: center; color: var(--muted); font-size: 0.8rem; padding: 1rem 0 2rem; }

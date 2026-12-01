@@ -171,9 +171,16 @@ def test_download_bundle_contains_layout(app, artifacts_dir, store):
     assert response.status_code == 200
     with tarfile.open(fileobj=io.BytesIO(response.get_data()), mode="r") as archive:
         names = archive.getnames()
+        index = json.loads(archive.extractfile("index.json").read())
     assert "index.json" in names
     assert "oci-layout" in names
     assert any(name.startswith("blobs/sha256/") for name in names)
+    # The layout names the tag so an offline importer knows what to load.
+    (descriptor,) = index["manifests"]
+    assert descriptor["annotations"]["org.opencontainers.image.ref.name"] == "latest"
+    assert (
+        descriptor["annotations"]["org.opencontainers.image.version"] == "6.6.6"
+    )
     # The exported layout verifies.
     import tempfile
     from pathlib import Path
@@ -184,8 +191,9 @@ def test_download_bundle_contains_layout(app, artifacts_dir, store):
     with tarfile.open(fileobj=io.BytesIO(response.get_data()), mode="r") as archive:
         archive.extractall(extract)
     report = verify_layout(extract, 10**9, 10**6)
-    # The top-level index is a nested multi-arch index: verification expects a
-    # single architecture, so it should refuse it but still find the objects.
+    # The top-level index is a tag-bearing index wrapping a nested multi-arch
+    # index; verification expects a single architecture, so it refuses the
+    # shape but every object it reaches must still be intact.
     assert all(obj.status == "ok" for obj in report.objects)
 
 

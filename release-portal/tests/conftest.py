@@ -56,6 +56,7 @@ def make_layout(
     config_arch: str | None = None,
     extra_manifest_platform: str | None = None,
     ref_name: str | None = None,
+    layer_payloads: list[bytes] | None = None,
 ) -> dict[str, Any]:
     """Create a single-architecture OCI layout and return descriptors."""
 
@@ -64,8 +65,12 @@ def make_layout(
         json.dumps({"imageLayoutVersion": "1.0.0"}), encoding="utf-8"
     )
     layer_descriptors = []
-    for position in range(layers):
-        payload = f"layer {position} of {arch} {version} build {os_name}".encode()
+    if layer_payloads is None:
+        layer_payloads = [
+            f"layer {position} of {arch} {version} build {os_name}".encode()
+            for position in range(layers)
+        ]
+    for payload in layer_payloads:
         layer_descriptors.append(
             {
                 "mediaType": LAYER_MT,
